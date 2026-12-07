@@ -1,12 +1,7 @@
 package main
 
 import (
-	"bytes"
-	"crypto/tls"
-	"encoding/json"
-	"io/ioutil"
 	"log"
-	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
@@ -17,8 +12,8 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Version 1.2
-const Version = "1.3"
+// Version of the system helper
+const Version = "1.4"
 
 // ExtensionsPath : Liman's Extension Folder
 const ExtensionsPath = "/liman/extensions/"
@@ -41,9 +36,14 @@ const AuthKeyPath = "/liman/keys/service.key"
 // ExtensionKeysPath : Extension Key' Path to fix permissions
 const ExtensionKeysPath = "/liman/keys/"
 
+// CorePath : Liman core installation path
 const CorePath = "/liman/server"
 
-var currentToken = ""
+// SocketDir and SocketPath : the helper only listens on this Unix socket.
+// The directory is root:liman 0750 and the socket root:liman 0660; on top of
+// that every connection's peer UID is checked (SO_PEERCRED).
+const SocketDir = "/run/liman_system"
+const SocketPath = SocketDir + "/system.sock"
 
 func main() {
 	err := godotenv.Load(CorePath + "/.env")
@@ -51,23 +51,48 @@ func main() {
 		log.Fatalln("Cannot read Liman environment file")
 	}
 
-	r := mux.NewRouter()
-	log.Println("Starting Liman System Helper & Extension Renderer")
+	log.Println("Starting Liman System Helper")
 	log.Println("Version : " + Version)
-	storeRandomKey()
+
+	limanUID, limanGID := lookupLimanUser()
+
+	// A fresh key on every start: keys from older versions were predictable.
+	token, err := rotateKey(AuthKeyPath, limanUID, limanGID)
+	if err != nil {
+		log.Fatalln("Cannot store service key: " + err.Error())
+	}
+
+	allowed := map[uint32]bool{0: true}
+	if limanUID >= 0 {
+		allowed[uint32(limanUID)] = true
+	}
+
+	r := mux.NewRouter()
 	r.HandleFunc("/dns", dnsHandler)
 	r.HandleFunc("/userAdd", userAddHandler)
 	r.HandleFunc("/userRemove", userRemoveHandler)
 	r.HandleFunc("/fixPermissions", permissionFixHandler)
-	r.HandleFunc("/certificateAdd", certificateAddHandler)
+	r.HandleFunc("/certificateAdd", certificateAddHandler(allowed))
 	r.HandleFunc("/installPackages", packageInstallHandler)
 	r.HandleFunc("/certificateRemove", certificateRemoveHandler)
 	r.HandleFunc("/fixExtensionKeysPermission", fixExtensionKeyHandler)
 	r.HandleFunc("/extensionRun", runExtensionHandler)
 	r.Use(loggingMiddleware)
-	r.Use(verifyTokenMiddleware)
-	log.Println("Service started at 127.0.0.1:3008")
-	log.Fatal(http.ListenAndServe("127.0.0.1:3008", r))
+	r.Use(peerMiddleware(allowed))
+	r.Use(tokenMiddleware(token))
+
+	listener, err := listenSocket(SocketDir, SocketPath, limanGID)
+	if err != nil {
+		log.Fatalln("Cannot listen on " + SocketPath + ": " + err.Error())
+	}
+
+	server := &http.Server{
+		Handler:           r,
+		ConnContext:       peerConnContext,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Println("Service started at unix:" + SocketPath)
+	log.Fatal(server.Serve(listener))
 }
 
 func loggingMiddleware(next http.Handler) http.Handler {
@@ -77,46 +102,64 @@ func loggingMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func verifyTokenMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		limanToken, _ := r.URL.Query()["liman_token"]
-		if len(limanToken) == 0 || limanToken[0] != currentToken {
-			log.Println("Invalid Auth Token Received")
-			http.NotFound(w, r)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+// queryParam returns the first value of a query parameter and whether it was sent.
+func queryParam(r *http.Request, name string) (string, bool) {
+	values, ok := r.URL.Query()[name]
+	if !ok || len(values) == 0 {
+		return "", false
+	}
+	return values[0], true
 }
 
-func testHandler(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("It works!\n"))
+func badRequest(w http.ResponseWriter, message string) {
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = w.Write([]byte(message + "\n"))
+}
+
+func respond(w http.ResponseWriter, ok bool, success, failure string) {
+	if ok {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(success + "\n"))
+		return
+	}
+	w.WriteHeader(http.StatusNotAcceptable)
+	_, _ = w.Write([]byte(failure + "\n"))
 }
 
 func dnsHandler(w http.ResponseWriter, r *http.Request) {
-	server1, _ := r.URL.Query()["server1"]
-	server2, _ := r.URL.Query()["server2"]
-	server3, _ := r.URL.Query()["server3"]
-	result := setDNSServers(server1[0], server2[0], server3[0])
-	if result == true {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("DNS updated!\n"))
-	} else {
-		w.WriteHeader(http.StatusNotAcceptable)
-		_, _ = w.Write([]byte("DNS update failed!\n"))
+	server1, _ := queryParam(r, "server1")
+	server2, _ := queryParam(r, "server2")
+	server3, _ := queryParam(r, "server3")
+	for _, server := range []string{server1, server2, server3} {
+		if !validDNSServer(server) {
+			badRequest(w, "Invalid DNS server")
+			return
+		}
 	}
+	respond(w, setDNSServers(server1, server2, server3), "DNS updated!", "DNS update failed!")
 }
 
 func packageInstallHandler(w http.ResponseWriter, r *http.Request) {
-	packages := r.URL.Query()["packages"][0]
+	raw, ok := queryParam(r, "packages")
+	if !ok {
+		badRequest(w, "packages parameter is missing")
+		return
+	}
+	packages, valid := parsePackages(raw)
+	if !valid {
+		badRequest(w, "Invalid package name")
+		return
+	}
 
 	command := "if [ -z '$(find /var/cache/apt/pkgcache.bin -mmin -60)' ]; then sudo apt-get update; fi;"
 	go func() {
 		executeCommand(command)
-		cmd := exec.Command("sudo", "apt-get", "install", "-o", "Dpkg::Use-Pty=0", "-o", "Dpkg::Options::='--force-confdef'", "-o", "Dpkg::Options::='--force-confold'", packages, "-qqy", "--force-yes")
-		cmd.Env = os.Environ()
-		cmd.Env = append(cmd.Env, "DEBIAN_FRONTEND=noninteractive")
+		// Package names are validated (no leading "-"), so they cannot be read as options.
+		args := []string{"apt-get", "install", "-o", "Dpkg::Use-Pty=0", "-o", "Dpkg::Options::='--force-confdef'", "-o", "Dpkg::Options::='--force-confold'"}
+		args = append(args, packages...)
+		args = append(args, "-qqy", "--force-yes")
+		cmd := exec.Command("sudo", args...)
+		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
 		cmd.Run()
 	}()
 
@@ -125,39 +168,30 @@ func packageInstallHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func fixExtensionKeyHandler(w http.ResponseWriter, r *http.Request) {
-	extensionID, _ := r.URL.Query()["extension_id"]
-	result := fixExtensionKeys(extensionID[0])
-	if result == true {
-		_, _ = w.Write([]byte("Key permissions updated!\n"))
-		w.WriteHeader(http.StatusOK)
-	} else {
-		_, _ = w.Write([]byte("Key permission update failed!\n"))
-		w.WriteHeader(http.StatusNotAcceptable)
+	extensionID, ok := queryParam(r, "extension_id")
+	if !ok || !validExtensionID(extensionID) {
+		badRequest(w, "Invalid extension_id")
+		return
 	}
+	respond(w, fixExtensionKeys(extensionID), "Key permissions updated!", "Key permission update failed!")
 }
 
 func userAddHandler(w http.ResponseWriter, r *http.Request) {
-	extensionID, _ := r.URL.Query()["extension_id"]
-	result := addUser(extensionID[0])
-	if result == true {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("New User Added!\n"))
-	} else {
-		w.WriteHeader(http.StatusNotAcceptable)
-		_, _ = w.Write([]byte("User add failed!\n"))
+	extensionID, ok := queryParam(r, "extension_id")
+	if !ok || !validExtensionID(extensionID) {
+		badRequest(w, "Invalid extension_id")
+		return
 	}
+	respond(w, addUser(cleanDash(extensionID)), "New User Added!", "User add failed!")
 }
 
 func userRemoveHandler(w http.ResponseWriter, r *http.Request) {
-	extensionID, _ := r.URL.Query()["extension_id"]
-	result := removeUser(extensionID[0])
-	if result == true {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("User Removed!\n"))
-	} else {
-		w.WriteHeader(http.StatusNotAcceptable)
-		_, _ = w.Write([]byte("User remove failed!\n"))
+	extensionID, ok := queryParam(r, "extension_id")
+	if !ok || !validExtensionID(extensionID) {
+		badRequest(w, "Invalid extension_id")
+		return
 	}
+	respond(w, removeUser(cleanDash(extensionID)), "User Removed!", "User remove failed!")
 }
 
 func cleanDash(text string) string {
@@ -165,48 +199,50 @@ func cleanDash(text string) string {
 }
 
 func permissionFixHandler(w http.ResponseWriter, r *http.Request) {
-	extensionID, _ := r.URL.Query()["extension_id"]
-	extensionName, _ := r.URL.Query()["extension_name"]
-
-	result := fixExtensionPermissions(extensionID[0], extensionName[0])
-	result = fixExtensionKeys(extensionID[0])
-	if result == true {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("Permissions fixed!\n"))
-	} else {
-		w.WriteHeader(http.StatusNotAcceptable)
-		_, _ = w.Write([]byte("Permission fix failed!\n"))
+	extensionID, okID := queryParam(r, "extension_id")
+	extensionName, okName := queryParam(r, "extension_name")
+	if !okID || !okName || !validExtensionID(extensionID) || !validExtensionName(extensionName) {
+		badRequest(w, "Invalid extension_id or extension_name")
+		return
 	}
+
+	result := fixExtensionPermissions(extensionID, extensionName)
+	result = fixExtensionKeys(extensionID) && result
+	respond(w, result, "Permissions fixed!", "Permission fix failed!")
 }
 
-func certificateAddHandler(w http.ResponseWriter, r *http.Request) {
-	tmpPath, _ := r.URL.Query()["tmpPath"]
-	targetName, _ := r.URL.Query()["targetName"]
-	result := addSystemCertificate(tmpPath[0], targetName[0])
-	if result == true {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("New Certificate Added!\n"))
-	} else {
-		w.WriteHeader(http.StatusNotAcceptable)
-		_, _ = w.Write([]byte("Certificate add failed!\n"))
+func certificateAddHandler(allowedOwners map[uint32]bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tmpPath, okPath := queryParam(r, "tmpPath")
+		targetName, okName := queryParam(r, "targetName")
+		if !okPath || !okName || !validCertificateName(targetName) {
+			badRequest(w, "Invalid tmpPath or targetName")
+			return
+		}
+		if !validTemporaryCertificate(tmpPath, allowedOwners) {
+			badRequest(w, "Invalid tmpPath")
+			return
+		}
+		respond(w, addSystemCertificate(tmpPath, targetName), "New Certificate Added!", "Certificate add failed!")
 	}
 }
 
 func certificateRemoveHandler(w http.ResponseWriter, r *http.Request) {
-	targetName, _ := r.URL.Query()["targetName"]
-	result := removeSystemCertificate(targetName[0])
-	if result == true {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("Certificate removed!\n"))
-	} else {
-		w.WriteHeader(http.StatusNotAcceptable)
-		_, _ = w.Write([]byte("Certificate remove failed!\n"))
+	targetName, ok := queryParam(r, "targetName")
+	if !ok || !validCertificateName(targetName) {
+		badRequest(w, "Invalid targetName")
+		return
 	}
+	respond(w, removeSystemCertificate(targetName), "Certificate removed!", "Certificate remove failed!")
 }
 
 func runExtensionHandler(w http.ResponseWriter, r *http.Request) {
-	command, _ := r.URL.Query()["command"]
-	output := runExtensionCommand(command[0])
+	command, ok := queryParam(r, "command")
+	if !ok {
+		badRequest(w, "command parameter is missing")
+		return
+	}
+	output := runExtensionCommand(command)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(output))
 }
@@ -216,81 +252,37 @@ func runExtensionCommand(command string) string {
 	return string(out)
 }
 
-func runExtensionBackgroundCommand(command string, userID string, handler string) {
-	output := runExtensionCommand(command)
-	requestBody, _ := json.Marshal(map[string]string{
-		"output":       output,
-		"user_id":      userID,
-		"system_token": currentToken,
-		"handler":      handler,
-	})
-	http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	time.Sleep(1 * time.Second)
-	http.Post("https://127.0.0.1/lmn/private/extensionRenderedHandler", "application/json", bytes.NewBuffer(requestBody))
-	log.Println("Background Render result sent to Liman 🤓")
-}
-
 func fixExtensionKeys(extensionID string) bool {
-	_, err := exec.Command("chmod", "-R", "700", ExtensionKeysPath+extensionID).Output()
+	_, err := exec.Command("chmod", "-R", "700", "--", ExtensionKeysPath+extensionID).Output()
 	if err != nil {
 		return false
 	}
 
 	if os.Getenv("CONTAINER_MODE") != "true" {
-		_, err = exec.Command("chown", "-R", cleanDash(extensionID)+":"+LimanUser, ExtensionKeysPath+extensionID).Output()
+		_, err = exec.Command("chown", "-R", "--", cleanDash(extensionID)+":"+LimanUser, ExtensionKeysPath+extensionID).Output()
 	} else {
-		_, err = exec.Command("chown", "-R", "extuser:"+LimanUser, ExtensionKeysPath+extensionID).Output()
+		_, err = exec.Command("chown", "-R", "--", "extuser:"+LimanUser, ExtensionKeysPath+extensionID).Output()
 	}
 
-	if err == nil {
-		return true
-	}
-	return false
+	return err == nil
 }
 
-func storeRandomKey() {
-	if _, err := os.Stat(AuthKeyPath); err == nil {
-		log.Println("Reading existing key.")
-		dat, _ := ioutil.ReadFile(AuthKeyPath)
-		currentToken = string(dat)
-		return
-	}
-
-	rand.Seed(time.Now().UnixNano())
-	chars := []rune("ABCDEFGHIJKLMNOPQRSTUVWXYZÅÄÖ" +
-		"abcdefghijklmnopqrstuvwxyzåäö" +
-		"0123456789")
-	length := 32
-	var b strings.Builder
-	for i := 0; i < length; i++ {
-		b.WriteRune(chars[rand.Intn(len(chars))])
-	}
-	key := b.String()
-	d1 := []byte(key)
-	currentToken = string(d1)
-	err := ioutil.WriteFile(AuthKeyPath, d1, 0700)
-	_, err2 := exec.Command("chown", "liman:liman", AuthKeyPath).Output()
-	if err != nil || err2 != nil {
-		panic("Key can't be stored")
-	}
-}
-
-func addUser(extensionID string) bool {
-	log.Println("Adding System User : " + extensionID)
-	_, err := exec.Command("useradd", "-r", "-s", DefaultShell, extensionID).Output()
+func addUser(username string) bool {
+	log.Println("Adding System User : " + username)
+	_, err := exec.Command("useradd", "-r", "-s", DefaultShell, "--", username).Output()
 	if err == nil {
-		log.Println("System User Added : " + extensionID)
+		log.Println("System User Added : " + username)
 		return true
 	}
 	log.Println(err)
 	return false
 }
 
-func removeUser(extensionID string) bool {
-	log.Println("Removing System User : " + extensionID)
-	_, err := exec.Command("userdel", extensionID).Output()
+func removeUser(username string) bool {
+	log.Println("Removing System User : " + username)
+	_, err := exec.Command("userdel", "--", username).Output()
 	if err == nil {
-		log.Println("System User Removed : " + extensionID)
+		log.Println("System User Removed : " + username)
 		return true
 	}
 	log.Println(err)
@@ -298,7 +290,7 @@ func removeUser(extensionID string) bool {
 }
 
 func fixExtensionPermissions(extensionID string, extensionName string) bool {
-	_, err := exec.Command("chmod", "-R", "770", ExtensionsPath+extensionName).Output()
+	_, err := exec.Command("chmod", "-R", "770", "--", ExtensionsPath+extensionName).Output()
 	log.Println("Fixing Extension Permissions")
 	if err != nil {
 		log.Println(err)
@@ -306,9 +298,9 @@ func fixExtensionPermissions(extensionID string, extensionName string) bool {
 	}
 
 	if os.Getenv("CONTAINER_MODE") != "true" {
-		_, err = exec.Command("chown", "-R", cleanDash(extensionID)+":"+LimanUser, ExtensionsPath+extensionName).Output()
+		_, err = exec.Command("chown", "-R", "--", cleanDash(extensionID)+":"+LimanUser, ExtensionsPath+extensionName).Output()
 	} else {
-		_, err = exec.Command("chown", "-R", "extuser:"+LimanUser, ExtensionsPath+extensionName).Output()
+		_, err = exec.Command("chown", "-R", "--", "extuser:"+LimanUser, ExtensionsPath+extensionName).Output()
 	}
 	if err == nil {
 		log.Println("Extension Permissions Fixed")
@@ -321,7 +313,7 @@ func fixExtensionPermissions(extensionID string, extensionName string) bool {
 func addSystemCertificate(tmpPath string, targetName string) bool {
 	certPath, certUpdateCommand := getCertificateStrings()
 	log.Println("Adding System Certificate")
-	_, err := exec.Command("mv", tmpPath, certPath+"/"+targetName+".crt").Output()
+	_, err := exec.Command("mv", "-f", "--", tmpPath, certPath+targetName+".crt").Output()
 	if err != nil {
 		log.Println(err)
 		return false
@@ -339,7 +331,7 @@ func addSystemCertificate(tmpPath string, targetName string) bool {
 func removeSystemCertificate(targetName string) bool {
 	log.Println("Removing System Certificate")
 	certPath, certUpdateCommand := getCertificateStrings()
-	_, err := exec.Command("rm", certPath+"/"+targetName+".crt").Output()
+	_, err := exec.Command("rm", "--", certPath+targetName+".crt").Output()
 	if err != nil {
 		log.Println(err)
 		return false
@@ -357,7 +349,7 @@ func removeSystemCertificate(targetName string) bool {
 func getCertificateStrings() (string, string) {
 	certPath := "/usr/local/share/ca-certificates/"
 	certUpdateCommand := "update-ca-certificates"
-	if isCentOs() == true {
+	if isCentOs() {
 		certPath = "/etc/pki/ca-trust/source/anchors/"
 		certUpdateCommand = "sudo update-ca-trust"
 	}
@@ -372,20 +364,13 @@ func setDNSServers(server1 string, server2 string, server3 string) bool {
 		return false
 	}
 	newData := DNSOptions + "\n"
-	if server1 != "" {
-		newData += "nameserver " + server1 + "\n"
+	for _, server := range []string{server1, server2, server3} {
+		if server != "" {
+			newData += "nameserver " + server + "\n"
+		}
 	}
 
-	if server2 != "" {
-		newData += "nameserver " + server2 + "\n"
-	}
-
-	if server3 != "" {
-		newData += "nameserver " + server3 + "\n"
-	}
-
-	err = ioutil.WriteFile(ResolvPath, []byte(newData), 0644)
-
+	err = os.WriteFile(ResolvPath, []byte(newData), 0644)
 	if err != nil {
 		log.Println(err)
 		return false
@@ -402,14 +387,11 @@ func setDNSServers(server1 string, server2 string, server3 string) bool {
 
 func isCentOs() bool {
 	_, err := os.Stat("/etc/redhat-release")
-	if os.IsNotExist(err) {
-		return false
-	}
-	return true
+	return !os.IsNotExist(err)
 }
 
 func executeCommand(input string) (string, error) {
 	cmd := exec.Command(DefaultShell, "-c", input)
-	stdout, stderr := cmd.Output()
-	return string(stdout), stderr
+	stdout, err := cmd.Output()
+	return string(stdout), err
 }
